@@ -1,4 +1,6 @@
-use super::{Cow, MISSING, Result, UPSTREAM, V, command, detailed, env, error_text, json};
+use super::{
+    Cow, MISSING, Result, UPSTREAM, V, command, detailed, env, error_text, json, next_cursor,
+};
 use std::process::{Command, Output};
 
 const GWS_AUTH: super::Error = (
@@ -99,34 +101,83 @@ fn matches(item: &V, fields: &[&str], q: &str) -> bool {
             .any(|s| s.to_lowercase().contains(q))
 }
 
-fn search_tasks(mut params: V, q: &str, limit: usize) -> Result<V> {
+const MAX_PAGES: usize = 20;
+
+fn collect_pages(
+    mut fetch: impl FnMut(&V) -> Result<V>,
+    mut params: V,
+    limit: Option<usize>,
+    preserve_meta: bool,
+    mut keep: impl FnMut(&V) -> bool,
+) -> Result<V> {
+    let mut result = None;
     let mut items = Vec::new();
-    params["maxResults"] = json!(100);
-    params["showCompleted"] = json!(true);
-    params["showHidden"] = json!(true);
     let mut seen = std::collections::HashSet::new();
-    loop {
-        let page = gws("tasks", "list", &params, None)?;
+    let mut truncated = false;
+    for page_index in 0.. {
+        let mut page = fetch(&params)?;
+        let next = page
+            .as_object_mut()
+            .and_then(|o| o.remove("nextPageToken"))
+            .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+        if preserve_meta && result.is_none() {
+            result = Some(page.clone());
+        }
         if let Some(rows) = page.get("items") {
-            for row in rows.as_array().ok_or(UPSTREAM)? {
-                if matches(row, &["title", "notes"], q) {
-                    items.push(row.clone());
+            let rows = rows.as_array().ok_or(UPSTREAM)?;
+            for (i, row) in rows.iter().enumerate() {
+                if !keep(row) {
+                    continue;
                 }
-                if items.len() == limit {
-                    return Ok(json!({"items":items}));
+                if limit.is_some_and(|max| items.len() == max) {
+                    truncated = true;
+                    break;
+                }
+                items.push(row.clone());
+                if limit.is_some_and(|max| items.len() == max)
+                    && (next.is_some() || rows[i + 1..].iter().any(&mut keep))
+                {
+                    truncated = true;
+                    break;
                 }
             }
         }
-        let Some(next) = page["nextPageToken"].as_str().filter(|s| !s.is_empty()) else {
+        if truncated {
+            break;
+        }
+        let Some(token) = next else {
             break;
         };
-        if !seen.insert(next.to_owned()) {
-            return Err(UPSTREAM);
+        let token = next_cursor(&mut seen, Some(&token))?;
+        if page_index + 1 >= MAX_PAGES {
+            truncated = true;
+            break;
         }
-        params["pageToken"] = json!(next);
+        params["pageToken"] = json!(token);
     }
-    Ok(json!({"items":items}))
+    let mut out = result.unwrap_or_else(|| json!({}));
+    out["items"] = json!(items);
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    Ok(out)
 }
+
+fn search_tasks(mut params: V, q: &str, limit: usize) -> Result<V> {
+    params["maxResults"] = json!(100);
+    params["showCompleted"] = json!(true);
+    params["showHidden"] = json!(true);
+    collect_pages(
+        |p| gws("tasks", "list", p, None),
+        params,
+        Some(limit),
+        false,
+        |row| matches(row, &["title", "notes"], q),
+    )
+}
+
+const KEEP_CARD_SELECTOR: &str =
+    r#".IZ65Hb-n0tgWb, [role="listitem"][data-id], [role="main"] [role="listitem"]"#;
 
 const KEEP: &str = r#"const t=await openTab('https://keep.google.com/u/0/');
 try {
@@ -134,20 +185,28 @@ try {
   const result=await t.evaluate(async ()=>{
     const url=location.href;
     if(location.hostname!=='keep.google.com') return {url};
-    const nodes=document.querySelectorAll('.IZ65Hb-n0tgWb, [role="listitem"][data-id], [role="main"] [role="listitem"]');
     /*operation*/
   });
   console.log(JSON.stringify(result));
 } finally {await closeTab(t);}"#;
 
-const KEEP_READ: &str = r#"const seen=new Set();
+const KEEP_READ: &str = r#"const nodes=document.querySelectorAll('/*cards*/');
+    const seen=new Set();
     const items=[];
     for(const n of nodes){
+      if(typeof n.getClientRects==='function' && n.getClientRects().length===0) continue;
+      if(typeof getComputedStyle==='function'){
+        const s=getComputedStyle(n);
+        if(s && (s.display==='none' || s.visibility==='hidden')) continue;
+      }
       const text=(n.innerText||'').trim();
-      if(!text || text==='메모 작성…' || text==='Take a note…' || seen.has(text)) continue;
-      seen.add(text);
+      if(!text || text==='메모 작성…' || text==='Take a note…') continue;
+      const id=(n.getAttribute('data-id')||'').trim()||null;
+      const key=id ? 'id:'+id : 'text:'+text;
+      if(seen.has(key)) continue;
+      seen.add(key);
       const lines=text.split(/\n+/);
-      items.push({id:n.getAttribute('data-id')||null, title:lines[0]||'', text});
+      items.push({id, title:lines[0]||'', text});
     }
     return {url,items};"#;
 
@@ -159,7 +218,7 @@ const KEEP_WRITE: &str = r#"const a=/*arguments*/;
     try {
       if(update){
         const q=a.query.toLowerCase();
-        const card=[...document.querySelectorAll('.IZ65Hb-n0tgWb')].find(n=>
+        const card=[...document.querySelectorAll('/*cards*/')].find(n=>
           visible(n) && (n.innerText||'').toLowerCase().includes(q));
         if(!card) return {url,error_code:'NOT_FOUND',error:'Matching Keep note card not found'};
         matched=card.innerText;
@@ -215,6 +274,17 @@ const KEEP_WRITE: &str = r#"const a=/*arguments*/;
       return {url,error_code:'KEEP_DOM_ERROR',error:step+': '+e.message};
     }"#;
 
+fn keep_script(write: bool, a: &V) -> String {
+    let operation = if write {
+        KEEP_WRITE
+            .replace("/*cards*/", KEEP_CARD_SELECTOR)
+            .replace("/*arguments*/", &a.to_string())
+    } else {
+        KEEP_READ.replace("/*cards*/", KEEP_CARD_SELECTOR)
+    };
+    KEEP.replace("/*operation*/", &operation)
+}
+
 fn keep(name: &str, a: &V, query: &str, limit: usize) -> Result<V> {
     let write = matches!(name, "keep.create" | "keep.update");
     let mut c = if let Ok(bin) = env::var("KEEP_BRIDGE_CMD") {
@@ -227,14 +297,9 @@ fn keep(name: &str, a: &V, query: &str, limit: usize) -> Result<V> {
         bridge
     } else {
         let mut aside = command(&env::var("ASIDE_BIN").unwrap_or_else(|_| "aside".into()));
-        let operation = if write {
-            KEEP_WRITE.replace("/*arguments*/", &a.to_string())
-        } else {
-            KEEP_READ.to_owned()
-        };
         aside
             .args(["repl", "--host", "local"])
-            .arg(KEEP.replace("/*operation*/", &operation));
+            .arg(keep_script(write, a));
         aside
     };
     let out = execute(&mut c)?;
@@ -302,14 +367,26 @@ pub fn run(name: &str, a: &V, limit: usize) -> Result<V> {
     let mut params = json!({"tasklist":a["tasklist_id"]});
     let q = a["query"].as_str().unwrap_or_default().to_lowercase();
     match name {
-        "tasks.lists" => gws("tasklists", "list", &json!({"maxResults":50}), None),
+        "tasks.lists" => collect_pages(
+            |p| gws("tasklists", "list", p, None),
+            json!({"maxResults":50}),
+            None,
+            true,
+            |_| true,
+        ),
         "tasks.list" => {
             params["maxResults"] = json!(limit);
             params["showCompleted"] = a["show_completed"].clone();
             if a["show_completed"] == true {
                 params["showHidden"] = json!(true);
             }
-            gws("tasks", "list", &params, None)
+            collect_pages(
+                |p| gws("tasks", "list", p, None),
+                params,
+                Some(limit),
+                true,
+                |_| true,
+            )
         }
         "tasks.search" => search_tasks(params, &q, limit),
         "tasks.create" | "tasks.update" => {
@@ -340,5 +417,104 @@ pub fn run(name: &str, a: &V, limit: usize) -> Result<V> {
             gws("tasks", "patch", &params, Some(json!({"status":status})))
         }
         _ => keep(name, a, &q, limit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_scripts_share_card_selector_and_drop_prequery() {
+        let expected_query = format!("document.querySelectorAll('{KEEP_CARD_SELECTOR}')");
+        assert!(!KEEP.contains("querySelectorAll"));
+        assert!(KEEP_CARD_SELECTOR.contains(r#"[role="listitem"][data-id]"#));
+        let read = keep_script(false, &json!({}));
+        assert!(read.contains(&expected_query));
+        assert!(read.contains("'id:'+id : 'text:'+text"));
+        let write = keep_script(true, &json!({"query":"x","text":"/*cards*/"}));
+        let (before_else, after_else) = write.split_once("}else{").unwrap();
+        assert!(before_else.contains(r#""text":"/*cards*/""#));
+        assert!(before_else.contains(&expected_query));
+        assert!(!after_else.contains(&expected_query));
+    }
+
+    #[test]
+    fn collect_pages_paginates_guards_cycles_and_reports_truncation() {
+        let mut calls = 0;
+        let out = collect_pages(
+            |p| {
+                calls += 1;
+                if calls == 1 {
+                    let items: Vec<_> = (0..30).map(|i| json!({"id":i})).collect();
+                    Ok(json!({"items":items,"nextPageToken":"p2"}))
+                } else {
+                    assert_eq!(p["pageToken"], "p2");
+                    let items: Vec<_> = (30..65).map(|i| json!({"id":i})).collect();
+                    Ok(json!({"items":items}))
+                }
+            },
+            json!({"maxResults":50}),
+            Some(50),
+            true,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(out["items"].as_array().unwrap().len(), 50);
+        assert_eq!(out["truncated"], true);
+        assert!(out.get("nextPageToken").is_none());
+
+        let mut page = 0;
+        let err = collect_pages(
+            |_| {
+                page += 1;
+                let token = if page == 1 { "a" } else if page == 2 { "b" } else { "a" };
+                Ok(json!({"items":[{"id":page}],"nextPageToken":token}))
+            },
+            json!({}),
+            None,
+            true,
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "UPSTREAM_ERROR");
+
+        let mut page = 0;
+        let capped = collect_pages(
+            |_| {
+                page += 1;
+                Ok(json!({"items":[{"id":page}],"nextPageToken":format!("t{page}")}))
+            },
+            json!({}),
+            None,
+            true,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(page, MAX_PAGES);
+        assert_eq!(capped["items"].as_array().unwrap().len(), MAX_PAGES);
+        assert_eq!(capped["truncated"], true);
+        assert!(capped.get("nextPageToken").is_none());
+
+        let exact = collect_pages(
+            |_| Ok(json!({"items":[{"id":1},{"id":2}]})),
+            json!({}),
+            Some(2),
+            false,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(exact["items"].as_array().unwrap().len(), 2);
+        assert!(exact.get("truncated").is_none());
+    }
+
+    #[test]
+    fn keep_read_skips_hidden_cards() {
+        let script = keep_script(false, &json!({}));
+        assert!(script.contains("typeof n.getClientRects==='function' && n.getClientRects().length===0"));
+        assert!(script.contains("typeof getComputedStyle==='function'"));
+        assert!(script.contains("s.display==='none'"));
+        assert!(script.contains("s.visibility==='hidden'"));
     }
 }

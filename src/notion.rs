@@ -1,6 +1,6 @@
 use super::{
     Cow, Error, MISSING, Result, UPSTREAM, V, command, detailed, env, error_text, invalid, json,
-    redact,
+    next_cursor, redact,
 };
 use std::{io::Write, process::Stdio};
 use url::Url;
@@ -21,6 +21,7 @@ struct Client {
     session: Option<String>,
     version: Option<String>,
     title_updated: bool,
+    content_updated: bool,
 }
 
 fn safe_header(s: &str) -> bool {
@@ -47,6 +48,7 @@ impl Client {
             session: None,
             version: None,
             title_updated: false,
+            content_updated: false,
         })
     }
 
@@ -71,7 +73,7 @@ impl Client {
         if let Some(v) = &self.version {
             config += &format!("header = \"MCP-Protocol-Version: {v}\"\n");
         }
-        if let Some(body) = body {
+        if let Some(ref body) = body {
             config += &format!("data-raw = {}\n", json!(body.to_string()));
         }
         let mut curl = command("curl");
@@ -135,20 +137,8 @@ impl Client {
         if text.trim().is_empty() {
             return Ok(V::Null);
         }
-        let mut data = serde_json::from_str::<V>(text)
-            .ok()
-            .or_else(|| {
-                text.split("\n\n")
-                    .filter_map(|event| {
-                        let payload = event
-                            .lines()
-                            .filter_map(|s| s.strip_prefix("data:"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        serde_json::from_str::<V>(&payload).ok()
-                    })
-                    .find(|v| v.get("id").is_some())
-            })
+        let expected_id = body.as_ref().and_then(|b| b.get("id"));
+        let mut data = parse_response(text, expected_id)
             .ok_or_else(|| self.failure(UPSTREAM, text))?;
         if data.get("error").is_some() || data["object"] == "error" {
             return Err(self.failure(UPSTREAM, error_text(&data).unwrap_or(text)));
@@ -165,7 +155,34 @@ impl Client {
         }
         Ok(data)
     }
+}
 
+fn parse_response(text: &str, expected_id: Option<&V>) -> Option<V> {
+    if let Ok(v) = serde_json::from_str::<V>(text) {
+        return match expected_id {
+            Some(id) if v.get("id") != Some(id) => None,
+            _ => Some(v),
+        };
+    }
+    text.split("\n\n")
+        .filter_map(|event| {
+            let payload = event
+                .lines()
+                .filter_map(|s| s.strip_prefix("data:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            serde_json::from_str::<V>(&payload).ok()
+        })
+        .find(|v| {
+            let has_outcome = v.get("result").is_some() || v.get("error").is_some();
+            match expected_id {
+                Some(id) => v.get("id") == Some(id) && has_outcome,
+                None => v.get("id").is_some() && has_outcome,
+            }
+        })
+}
+
+impl Client {
     fn rest(&mut self, name: &str, a: &V, limit: usize) -> Result<V> {
         let properties =
             || json!({"title":{"title":[{"type":"text","text":{"content":a["title"]}}]}});
@@ -178,14 +195,33 @@ impl Client {
             let parent = a.get("parent_id").ok_or_else(|| {
                 invalid(
                     "parent_id",
-                    "required when creating through the REST API; provide a Notion page ID or URL",
+                    "required when creating through the REST API; provide a Notion page or database ID or URL",
                 )
             })?;
-            let mut body = json!({"parent":{"page_id":parent},"properties":properties()});
-            if let Some(content) = a.get("content") {
-                body["children"] = children(content);
-            }
-            return self.send("/pages", Some(body));
+            let title_prop = a
+                .get("title_property")
+                .and_then(V::as_str)
+                .unwrap_or("title");
+            let props = json!({title_prop:{"title":[{"type":"text","text":{"content":a["title"]}}]}});
+            let build_body = |key: &str| {
+                let mut body = json!({"parent":{key:parent},"properties":props});
+                if let Some(content) = a.get("content") {
+                    body["children"] = children(content);
+                }
+                body
+            };
+            return match a.get("parent_type").and_then(V::as_str) {
+                Some("database" | "data_source") => {
+                    self.send("/pages", Some(build_body("database_id")))
+                }
+                Some("page") => self.send("/pages", Some(build_body("page_id"))),
+                _ => match self.send("/pages", Some(build_body("page_id"))) {
+                    Err(("NOTION_NOT_FOUND", _)) => {
+                        self.send("/pages", Some(build_body("database_id")))
+                    }
+                    other => other,
+                },
+            };
         }
         if name != "notion.read"
             && let Some(id) = a["page_id"].as_str()
@@ -205,15 +241,16 @@ impl Client {
                 let mut old = Vec::new();
                 if a["mode"] == "replace" {
                     let mut next = path.clone();
+                    let mut seen = std::collections::HashSet::new();
                     loop {
                         let data = self.send(&next, None)?;
                         for block in data["results"].as_array().ok_or(UPSTREAM)? {
-                            old.push(page_id(block["id"].as_str().ok_or(UPSTREAM)?, "block id")?);
+                            old.push(block_to_archive(block)?);
                         }
                         if data["has_more"] != true {
                             break;
                         }
-                        let cursor = data["next_cursor"].as_str().ok_or(UPSTREAM)?;
+                        let cursor = next_cursor(&mut seen, data["next_cursor"].as_str())?;
                         next = format!(
                             "{path}?start_cursor={}",
                             url::form_urlencoded::byte_serialize(cursor.as_bytes())
@@ -223,6 +260,7 @@ impl Client {
                 }
                 result =
                     self.request("PATCH", &path, Some(json!({"children":children(content)})))?;
+                self.content_updated = true;
                 for block in old {
                     self.request(
                         "PATCH",
@@ -286,14 +324,36 @@ impl Client {
                 0,
             ),
             "notion.create" => {
-                let mut args = json!({"pages":[{"properties":{"title":a["title"]}}]});
+                let title_prop = a
+                    .get("title_property")
+                    .and_then(V::as_str)
+                    .unwrap_or("title");
+                let mut base_args = json!({"pages":[{"properties":{title_prop:a["title"]}}]});
                 if let Some(content) = a.get("content") {
-                    args["pages"][0]["content"] = content.clone();
+                    base_args["pages"][0]["content"] = content.clone();
                 }
-                if let Some(parent) = a.get("parent_id") {
-                    args["parent"] = json!({"page_id":parent});
+                let Some(parent) = a.get("parent_id") else {
+                    return self.invoke(2, "notion-create-pages", base_args, 0);
+                };
+                let keys: &[&str] = match a.get("parent_type").and_then(V::as_str) {
+                    Some("page") => &["page_id"],
+                    Some("database") => &["database_id"],
+                    Some("data_source") => &["data_source_id"],
+                    _ => &["page_id", "data_source_id", "database_id"],
+                };
+                let mut last_err = UPSTREAM;
+                for (i, key) in keys.iter().enumerate() {
+                    let mut args = base_args.clone();
+                    args["parent"] = json!({*key: parent});
+                    match self.invoke(2 + i as u32, "notion-create-pages", args, 0) {
+                        Ok(v) => return Ok(v),
+                        Err(e) if i + 1 < keys.len() && e.1.contains("Could not find") => {
+                            last_err = e;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                self.invoke(2, "notion-create-pages", args, 0)
+                Err(last_err)
             }
             "notion.delete" => self.invoke(
                 2,
@@ -363,6 +423,7 @@ impl Client {
 }
 
 fn page_id(input: &str, field: &str) -> Result<String> {
+    let input = input.strip_prefix("collection://").unwrap_or(input);
     let invalid_id = || {
         invalid(
             field,
@@ -421,6 +482,15 @@ fn page_id(input: &str, field: &str) -> Result<String> {
 }
 
 pub fn run(name: &str, a: &mut V, limit: usize) -> Result<V> {
+    if name == "notion.create"
+        && a.get("parent_id").is_none()
+        && (a.get("parent_type").is_some() || a.get("title_property").is_some())
+    {
+        return Err(invalid(
+            "parent_id",
+            "required when parent_type or title_property is provided",
+        ));
+    }
     for field in ["page_id", "parent_id", "id"] {
         if let Some(input) = a[field].as_str() {
             a[field] = V::String(page_id(input, field)?);
@@ -447,11 +517,7 @@ pub fn run(name: &str, a: &mut V, limit: usize) -> Result<V> {
         client.mcp(name, a, limit)
     };
     let mut data = result.map_err(|err| {
-        if client.title_updated {
-            ("PARTIAL_UPDATE", err.1)
-        } else {
-            err
-        }
+        partial_error(client.title_updated, client.content_updated, err)
     })?;
     if name == "notion.search"
         && let Some(rows) = data.get_mut("results").and_then(V::as_array_mut)
@@ -461,16 +527,61 @@ pub fn run(name: &str, a: &mut V, limit: usize) -> Result<V> {
             .ok_or_else(|| invalid("query", "required non-empty string"))?
             .to_lowercase();
         for row in rows.iter_mut().filter(|row| row.is_object()) {
-            let exact = ["title", "highlight", "url"]
-                .iter()
-                .filter_map(|field| row[field].as_str())
-                .any(|s| s.to_lowercase().contains(&query));
+            let exact = row_exact_match(row, &query);
             row["exact_match"] = json!(exact);
         }
     }
     Ok(data)
 }
 
+fn block_to_archive(block: &V) -> Result<String> {
+    if matches!(block["type"].as_str(), Some("child_page" | "child_database")) {
+        return Err(invalid(
+            "mode",
+            "replace is refused when the page contains child_page or child_database blocks",
+        ));
+    }
+    page_id(block["id"].as_str().ok_or(UPSTREAM)?, "block id")
+}
+
+fn partial_error(title_updated: bool, content_updated: bool, err: Error) -> Error {
+    match (title_updated, content_updated) {
+        (true, true) => ("PARTIAL_UPDATE_BOTH", err.1),
+        (true, false) => ("PARTIAL_UPDATE", err.1),
+        (false, true) => ("PARTIAL_UPDATE_CONTENT", err.1),
+        (false, false) => err,
+    }
+}
+
+fn rich_text_match(items: &[V], query: &str) -> bool {
+    let text: String = items
+        .iter()
+        .filter_map(|item| item["plain_text"].as_str())
+        .collect();
+    text.to_lowercase().contains(query)
+}
+
+fn row_exact_match(row: &V, query: &str) -> bool {
+    if ["title", "highlight", "url"]
+        .iter()
+        .filter_map(|field| row[field].as_str())
+        .any(|s| s.to_lowercase().contains(query))
+    {
+        return true;
+    }
+    if let Some(items) = row["title"].as_array()
+        && rich_text_match(items, query)
+    {
+        return true;
+    }
+    row["properties"]
+        .as_object()
+        .into_iter()
+        .flat_map(|props| props.values())
+        .filter(|prop| prop["type"] == "title")
+        .filter_map(|prop| prop["title"].as_array())
+        .any(|items| rich_text_match(items, query))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,8 +615,110 @@ mod tests {
         );
     }
     #[test]
+    fn collection_url_prefix_is_stripped() {
+        let id = "c379c7d6-7aec-4ab1-a2d7-d29cd918546b";
+        assert_eq!(
+            page_id(&format!("collection://{id}"), "parent_id").unwrap(),
+            id
+        );
+    }
+    #[test]
     fn reject_unencrypted_remote_or_injected_header() {
         assert!(Client::new("http://example.org".into(), "x".into()).is_err());
         assert!(Client::new("https://example.org".into(), "x\nbad".into()).is_err());
+    }
+    #[test]
+    fn exact_match_checks_nested_rest_title_plain_text() {
+        let row = json!({
+            "object": "page",
+            "properties": {
+                "Status": {"type": "select", "select": {"name": "Alpha"}},
+                "Name": {
+                    "type": "title",
+                    "title": [
+                        {"type": "text", "plain_text": "Project "},
+                        {"type": "text", "plain_text": "Phoenix"}
+                    ]
+                }
+            }
+        });
+        assert!(row_exact_match(&row, "project phoenix"));
+        assert!(row_exact_match(&row, "phoenix"));
+        assert!(!row_exact_match(&row, "alpha"));
+        let top = json!({"title": "Top Match", "highlight": "", "url": "https://notion.so/x"});
+        assert!(row_exact_match(&top, "top match"));
+        assert!(row_exact_match(&top, "notion.so/x"));
+    }
+    #[test]
+    fn sse_matches_expected_id_and_skips_intervening_ping() {
+        let sse = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"ping\"}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"notifications/progress\"}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n",
+        );
+        let parsed = parse_response(sse, Some(&json!(2))).unwrap();
+        assert_eq!(parsed["id"], 2);
+        assert_eq!(parsed["result"]["content"][0]["text"], "ok");
+        assert!(parse_response(sse, Some(&json!(99))).is_none());
+    }
+    #[test]
+    fn create_rejects_parent_type_or_title_property_without_parent_id() {
+        for mut args in [
+            json!({"title":"x","parent_type":"database"}),
+            json!({"title":"x","title_property":"할일"}),
+        ] {
+            let err = run("notion.create", &mut args, 0).unwrap_err();
+            assert_eq!(err.0, "INVALID_ARGUMENTS", "args={args}");
+            assert!(err.1.contains("parent_id"), "err={err:?}");
+        }
+    }
+    #[test]
+    fn partial_error_reports_title_and_content_flags() {
+        let base = ("UPSTREAM_ERROR", Cow::Borrowed("archive failed"));
+        assert_eq!(partial_error(false, false, base.clone()).0, "UPSTREAM_ERROR");
+        assert_eq!(partial_error(true, false, base.clone()).0, "PARTIAL_UPDATE");
+        assert_eq!(
+            partial_error(false, true, base.clone()).0,
+            "PARTIAL_UPDATE_CONTENT"
+        );
+        assert_eq!(
+            partial_error(true, true, base).0,
+            "PARTIAL_UPDATE_BOTH"
+        );
+    }
+    #[test]
+    fn parse_response_enforces_expected_id_on_plain_json() {
+        let body = r#"{"id":99,"result":{}}"#;
+        assert!(parse_response(body, Some(&json!(2))).is_none());
+        assert_eq!(parse_response(body, Some(&json!(99))).unwrap()["id"], 99);
+        assert_eq!(parse_response(body, None).unwrap()["id"], 99);
+    }
+    #[test]
+    fn exact_match_checks_top_level_title_rich_text_array() {
+        let row = json!({
+            "title": [
+                {"type": "text", "plain_text": "Top "},
+                {"type": "text", "plain_text": "Rich"}
+            ]
+        });
+        assert!(row_exact_match(&row, "top rich"));
+        assert!(row_exact_match(&row, "rich"));
+        assert!(!row_exact_match(&row, "other"));
+    }
+    #[test]
+    fn replace_refuses_child_page_and_child_database_blocks() {
+        let id = "123456789abcdef0123456789abcdef0";
+        for kind in ["child_page", "child_database"] {
+            let err = block_to_archive(&json!({"id": id, "type": kind})).unwrap_err();
+            assert_eq!(err.0, "INVALID_ARGUMENTS", "kind={kind}");
+            assert!(err.1.contains(kind) || err.1.contains("child_page"));
+        }
+        assert_eq!(
+            block_to_archive(&json!({"id": id, "type": "paragraph"})).unwrap(),
+            id
+        );
     }
 }

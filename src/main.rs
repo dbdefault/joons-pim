@@ -25,12 +25,31 @@ fn expected(p: &V) -> String {
             let max = p["maximum"].as_u64().unwrap_or(u64::MAX);
             format!("integer in range {min}..={max}")
         }
+        _ if p["anyOf"].is_array() => p["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(expected)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ if p["enum"].as_array().is_some_and(|v| v == &[json!("")]) => "empty string".into(),
         _ if p["enum"].is_array() => format!("one of {}", p["enum"]),
         _ if p["format"] == "date-time" => "RFC 3339 date-time string".into(),
         _ if p.get("minLength").is_some() => "non-empty string".into(),
         _ => "string".into(),
     }
 }
+pub(crate) fn next_cursor(
+    seen: &mut std::collections::HashSet<String>,
+    cursor: Option<&str>,
+) -> Result<String> {
+    let cursor = cursor.filter(|s| !s.is_empty()).ok_or(UPSTREAM)?;
+    if !seen.insert(cursor.to_owned()) {
+        return Err(UPSTREAM);
+    }
+    Ok(cursor.to_owned())
+}
+
 const UPSTREAM: Error = (
     "UPSTREAM_ERROR",
     Cow::Borrowed("Provider failed or returned an unexpected response."),
@@ -150,6 +169,18 @@ fn catalog() -> V {
         t["inputSchema"]["anyOf"] = json!([{"required":["page_id"]},{"required":["id"]}]);
         t
     };
+    let notion_create = {
+        let mut t = tool(
+            "notion.create",
+            "Create a Notion page or database item. parent_id is optional (page, database, or data_source ID/URL); set parent_type ('page', 'database', 'data_source') and optional title_property (default 'title') when targeting a database. When parent_id is omitted through Notion MCP, creates a private top-level page.",
+            json!({"title":text,"content":string,"parent_id":text,"parent_type":{"type":"string","enum":["page","database","data_source"]},"title_property":text}),
+            &["title"],
+            true,
+        );
+        t["inputSchema"]["dependentRequired"] =
+            json!({"parent_type":["parent_id"],"title_property":["parent_id"]});
+        t
+    };
     json!([
         tool(
             "tasks.lists",
@@ -189,7 +220,7 @@ fn catalog() -> V {
         update(
             "tasks.update",
             "Update task fields with user approval.",
-            json!({"tasklist_id":list,"task_id":text,"title":text,"notes":string,"due":{"type":"string","description":"Google Tasks REST keeps only the scheduled date as RFC 3339 midnight UTC; any time component is not preserved."},"status":{"type":"string","enum":["needsAction","completed"]}}),
+            json!({"tasklist_id":list,"task_id":text,"title":text,"notes":string,"due":{"type":"string","anyOf":[{"format":"date-time"},{"enum":[""]}],"description":"Google Tasks REST keeps only the scheduled date as RFC 3339 midnight UTC; any time component is not preserved. Pass empty string to clear."},"status":{"type":"string","enum":["needsAction","completed"]}}),
             "task_id",
             &["title", "notes", "due", "status"]
         ),
@@ -236,13 +267,7 @@ fn catalog() -> V {
             false
         ),
         notion_read,
-        tool(
-            "notion.create",
-            "Create a Notion page with user approval. parent_id is optional; when omitted through the Notion MCP connection, creates a private top-level page. REST API keys require parent_id.",
-            json!({"title":text,"content":string,"parent_id":text}),
-            &["title"],
-            true
-        ),
+        notion_create,
         update(
             "notion.update",
             "Update a Notion page title or content with user approval.",
@@ -258,6 +283,17 @@ fn catalog() -> V {
             true
         )
     ])
+}
+
+fn valid_string(p: &V, v: &V, s: &str) -> bool {
+    !s.contains('\0')
+        && (p.get("minLength").is_none()
+            || !s.chars().all(|c| c.is_whitespace() || c.is_control()))
+        && p["enum"].as_array().is_none_or(|values| values.contains(v))
+        && (p["format"] != "date-time" || chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        && p["anyOf"]
+            .as_array()
+            .is_none_or(|options| options.iter().any(|o| valid_string(o, v, s)))
 }
 
 fn validate(schema: &V, args: &mut V) -> Result<()> {
@@ -287,12 +323,7 @@ fn validate(schema: &V, args: &mut V) -> Result<()> {
                 let max = p["maximum"].as_u64().unwrap_or(u64::MAX);
                 n >= min && n <= max
             }),
-            _ => v.as_str().is_some_and(|s| {
-                (p.get("minLength").is_none() || !s.trim().is_empty())
-                    && p["enum"].as_array().is_none_or(|values| values.contains(v))
-                    && (p["format"] != "date-time"
-                        || chrono::DateTime::parse_from_rfc3339(s).is_ok())
-            }),
+            _ => v.as_str().is_some_and(|s| valid_string(p, v, s)),
         };
         if !valid {
             return Err(invalid(key, &format!("expected {}", expected(p))));
@@ -419,6 +450,14 @@ fn rpc(tools: &V, line: &str) -> Option<V> {
                     "ok":false,"partial":true,"title_updated":true,"content_updated":false,
                     "error_code":"UPSTREAM_ERROR","message":msg
                 }),
+                Err(("PARTIAL_UPDATE_CONTENT", msg)) => json!({
+                    "ok":false,"partial":true,"title_updated":false,"content_updated":true,
+                    "error_code":"UPSTREAM_ERROR","message":msg
+                }),
+                Err(("PARTIAL_UPDATE_BOTH", msg)) => json!({
+                    "ok":false,"partial":true,"title_updated":true,"content_updated":true,
+                    "error_code":"UPSTREAM_ERROR","message":msg
+                }),
                 Err((code, msg)) => json!({"ok":false,"error_code":code,"message":msg}),
             };
             json!({"isError":body["ok"]==false,"content":[{"type":"text","text":body.to_string()}],"structuredContent":body})
@@ -428,28 +467,61 @@ fn rpc(tools: &V, line: &str) -> Option<V> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn filtered_catalog(only: Option<&str>) -> V {
+fn parse_only(args: &[String]) -> std::result::Result<Option<&str>, String> {
+    let mut iter = args.iter().skip(1);
+    let mut only = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--only" {
+            let val = iter
+                .next()
+                .map(String::as_str)
+                .ok_or_else(|| "--only requires a value: notion or google".to_owned())?;
+            if !matches!(val, "notion" | "google") {
+                return Err(format!(
+                    "invalid --only value {val:?}: expected notion or google"
+                ));
+            }
+            only = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--only=") {
+            if !matches!(val, "notion" | "google") {
+                return Err(format!(
+                    "invalid --only value {val:?}: expected notion or google"
+                ));
+            }
+            only = Some(val);
+        } else if arg.starts_with("--only") {
+            return Err(format!(
+                "invalid --only flag {arg:?}: expected --only notion|google or --only=notion|google"
+            ));
+        }
+    }
+    Ok(only)
+}
+
+fn filtered_catalog(only: Option<&str>) -> std::result::Result<V, String> {
     let mut list = catalog();
     if let (Some(group), Some(arr)) = (only, list.as_array_mut()) {
-        arr.retain(|t| {
-            let name = t["name"].as_str().unwrap_or("");
-            match group {
-                "notion" => name.starts_with("notion."),
-                "google" => name.starts_with("keep.") || name.starts_with("tasks."),
-                _ => true,
+        match group {
+            "notion" => arr.retain(|t| t["name"].as_str().unwrap_or("").starts_with("notion.")),
+            "google" => arr.retain(|t| {
+                let name = t["name"].as_str().unwrap_or("");
+                name.starts_with("keep.") || name.starts_with("tasks.")
+            }),
+            _ => {
+                return Err(format!(
+                    "invalid --only value {group:?}: expected notion or google"
+                ));
             }
-        });
+        }
     }
-    list
+    Ok(list)
 }
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
-    let only = args
-        .windows(2)
-        .find(|w| w[0] == "--only")
-        .map(|w| w[1].as_str());
-    let tools = filtered_catalog(only);
+    let only = parse_only(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let tools =
+        filtered_catalog(only).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         if let Some(response) = rpc(&tools, &line?) {
@@ -469,13 +541,57 @@ mod tests {
             ("google", 11, "notion.delete"),
             ("notion", 5, "tasks.delete"),
         ] {
-            let tools = filtered_catalog(Some(group));
+            let tools = filtered_catalog(Some(group)).unwrap();
             assert_eq!(tools.as_array().unwrap().len(), count);
             assert_eq!(
                 call(&tools, &json!({"name":excluded})).unwrap_err().0,
                 "UNKNOWN_TOOL"
             );
         }
+    }
+    #[test]
+    fn parse_only_accepts_valid_values_and_rejects_invalid_or_missing() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_only(&s(&["joons-pim"])).unwrap(), None);
+        assert_eq!(
+            filtered_catalog(None).unwrap().as_array().unwrap().len(),
+            16
+        );
+        assert_eq!(
+            parse_only(&s(&["joons-pim", "--only", "notion"])).unwrap(),
+            Some("notion")
+        );
+        assert_eq!(
+            filtered_catalog(Some("notion"))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            parse_only(&s(&["joons-pim", "--only=google"])).unwrap(),
+            Some("google")
+        );
+        assert_eq!(
+            filtered_catalog(Some("google"))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            11
+        );
+        for bad in [
+            s(&["joons-pim", "--only"]),
+            s(&["joons-pim", "--only", "notoin"]),
+            s(&["joons-pim", "--only=notoin"]),
+            s(&["joons-pim", "--only="]),
+            s(&["joons-pim", "--only:google"]),
+            s(&["joons-pim", "--onlygoogle"]),
+        ] {
+            assert!(parse_only(&bad).is_err(), "expected error for {bad:?}");
+        }
+        assert!(filtered_catalog(Some("notoin")).is_err());
     }
     #[test]
     fn notifications_never_execute_writes() {
@@ -493,6 +609,27 @@ mod tests {
         }
     }
     #[test]
+    fn tasks_update_validates_due_format_and_allows_clear() {
+        let tools = catalog();
+        let schema = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tasks.update")
+            .unwrap()["inputSchema"];
+        for due in ["", "2026-12-01T12:00:00Z", "2026-12-01T00:00:00+09:00"] {
+            let mut args = json!({"task_id":"t","due":due});
+            assert!(validate(schema, &mut args).is_ok(), "due={due:?}");
+        }
+        for due in ["tomorrow", "2026-02-30T00:00:00Z", " "] {
+            let mut args = json!({"task_id":"t","due":due});
+            let err = validate(schema, &mut args).unwrap_err();
+            assert_eq!(err.0, "INVALID_ARGUMENTS", "due={due:?}");
+            assert!(err.1.contains("due") && err.1.contains("RFC 3339"));
+        }
+    }
+
+    #[test]
     fn nested_auth_fields_are_removed() {
         let mut data =
             json!({"items":[{"accessToken":"x","api_key":"x","title":"Bearer x","body":"fine"}]});
@@ -501,5 +638,30 @@ mod tests {
             data,
             json!({"items":[{"title":"[redacted]","body":"fine"}]})
         );
+    }
+    #[test]
+    fn notion_create_allows_title_only_and_rejects_orphaned_parent_options() {
+        let tools = catalog();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "notion.create")
+            .unwrap();
+        assert!(!tool["description"].as_str().unwrap().contains("with user approval"));
+        assert_eq!(
+            tool["inputSchema"]["dependentRequired"],
+            json!({"parent_type":["parent_id"],"title_property":["parent_id"]})
+        );
+        let mut ok_args = json!({"title":"x"});
+        assert!(validate(&tool["inputSchema"], &mut ok_args).is_ok());
+        for args in [
+            json!({"title":"x","parent_type":"database"}),
+            json!({"title":"x","title_property":"할일"}),
+        ] {
+            let err = call(&tools, &json!({"name":"notion.create","arguments":args})).unwrap_err();
+            assert_eq!(err.0, "INVALID_ARGUMENTS", "args={args}");
+            assert!(err.1.contains("parent_id"), "err={err:?}");
+        }
     }
 }
