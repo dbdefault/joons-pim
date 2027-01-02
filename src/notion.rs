@@ -14,6 +14,9 @@ const NOT_FOUND: Error = (
     Cow::Borrowed("Notion object not found or not shared."),
 );
 const VERSION: &str = "2025-06-18";
+const MAX_RICH_TEXT_CONTENT_UNITS: usize = 2000;
+const MAX_RICH_TEXT_ITEMS: usize = 100;
+const MAX_REQUEST_BYTES: usize = 500 * 1024;
 
 struct Client {
     base: String,
@@ -210,14 +213,20 @@ impl Client {
                 }
                 body
             };
+            let page_body = build_body("page_id");
+            validate_request_body(&page_body)?;
             return match a.get("parent_type").and_then(V::as_str) {
                 Some("database" | "data_source") => {
-                    self.send("/pages", Some(build_body("database_id")))
+                    let db_body = build_body("database_id");
+                    validate_request_body(&db_body)?;
+                    self.send("/pages", Some(db_body))
                 }
-                Some("page") => self.send("/pages", Some(build_body("page_id"))),
-                _ => match self.send("/pages", Some(build_body("page_id"))) {
+                Some("page") => self.send("/pages", Some(page_body)),
+                _ => match self.send("/pages", Some(page_body)) {
                     Err(("NOTION_NOT_FOUND", _)) => {
-                        self.send("/pages", Some(build_body("database_id")))
+                        let db_body = build_body("database_id");
+                        validate_request_body(&db_body)?;
+                        self.send("/pages", Some(db_body))
                     }
                     other => other,
                 },
@@ -230,36 +239,47 @@ impl Client {
             if name == "notion.delete" {
                 return self.request("PATCH", &page, Some(json!({"archived":true})));
             }
+            let title_body = a
+                .get("title")
+                .map(|_| json!({"properties": properties()}));
+            let content_body = a
+                .get("content")
+                .map(|content| json!({"children": children(content)}));
+            if let Some(body) = &title_body {
+                validate_request_body(body)?;
+            }
+            if let Some(body) = &content_body {
+                validate_request_body(body)?;
+            }
+            let path = format!("/blocks/{id}/children");
+            // Preflight all paginated children before the first mutation so protected blocks cause 0 writes.
+            let mut old = Vec::new();
+            if content_body.is_some() && a["mode"] == "replace" {
+                let mut next = path.clone();
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let data = self.send(&next, None)?;
+                    for block in data["results"].as_array().ok_or(UPSTREAM)? {
+                        old.push(block_to_archive(block)?);
+                    }
+                    if data["has_more"] != true {
+                        break;
+                    }
+                    let cursor = next_cursor(&mut seen, data["next_cursor"].as_str())?;
+                    next = format!(
+                        "{path}?start_cursor={}",
+                        url::form_urlencoded::byte_serialize(cursor.as_bytes())
+                            .collect::<String>()
+                    );
+                }
+            }
             let mut result = V::Null;
-            if a.get("title").is_some() {
-                result = self.request("PATCH", &page, Some(json!({"properties":properties()})))?;
+            if let Some(body) = title_body {
+                result = self.request("PATCH", &page, Some(body))?;
                 self.title_updated = true;
             }
-            if let Some(content) = a.get("content") {
-                let path = format!("/blocks/{id}/children");
-                // The children endpoint only appends. Retire old blocks only after the write succeeds.
-                let mut old = Vec::new();
-                if a["mode"] == "replace" {
-                    let mut next = path.clone();
-                    let mut seen = std::collections::HashSet::new();
-                    loop {
-                        let data = self.send(&next, None)?;
-                        for block in data["results"].as_array().ok_or(UPSTREAM)? {
-                            old.push(block_to_archive(block)?);
-                        }
-                        if data["has_more"] != true {
-                            break;
-                        }
-                        let cursor = next_cursor(&mut seen, data["next_cursor"].as_str())?;
-                        next = format!(
-                            "{path}?start_cursor={}",
-                            url::form_urlencoded::byte_serialize(cursor.as_bytes())
-                                .collect::<String>()
-                        );
-                    }
-                }
-                result =
-                    self.request("PATCH", &path, Some(json!({"children":children(content)})))?;
+            if let Some(body) = content_body {
+                result = self.request("PATCH", &path, Some(body))?;
                 self.content_updated = true;
                 for block in old {
                     self.request(
@@ -534,6 +554,52 @@ pub fn run(name: &str, a: &mut V, limit: usize) -> Result<V> {
     Ok(data)
 }
 
+fn validate_rich_text_limits(value: &V) -> Result<()> {
+    match value {
+        V::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "rich_text" | "title")
+                    && let Some(items) = v.as_array()
+                    && items.len() > MAX_RICH_TEXT_ITEMS
+                {
+                    return Err(invalid(
+                        k,
+                        "rich_text array exceeds 100 items limit; refusing without truncating",
+                    ));
+                }
+                if k == "text"
+                    && let Some(content) = v.get("content").and_then(V::as_str)
+                    && content.encode_utf16().count() > MAX_RICH_TEXT_CONTENT_UNITS
+                {
+                    return Err(invalid(
+                        "content",
+                        "text.content exceeds 2000 UTF-16 units limit; refusing without truncating",
+                    ));
+                }
+                validate_rich_text_limits(v)?;
+            }
+        }
+        V::Array(items) => {
+            for item in items {
+                validate_rich_text_limits(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_request_body(body: &V) -> Result<()> {
+    let size = serde_json::to_vec(body).map_err(|_| UPSTREAM)?.len();
+    if size > MAX_REQUEST_BYTES {
+        return Err(invalid(
+            "request",
+            "Notion request body exceeds 500KB limit; refusing without truncating",
+        ));
+    }
+    validate_rich_text_limits(body)
+}
+
 fn block_to_archive(block: &V) -> Result<String> {
     if matches!(block["type"].as_str(), Some("child_page" | "child_database")) {
         return Err(invalid(
@@ -719,6 +785,155 @@ mod tests {
         assert_eq!(
             block_to_archive(&json!({"id": id, "type": "paragraph"})).unwrap(),
             id
+        );
+    }
+
+    #[test]
+    fn input_limits_enforce_utf16_array_and_request_size() {
+        let make_body = |text: String| {
+            json!({"children":[{"object":"block","type":"paragraph","paragraph":{
+                "rich_text":[{"type":"text","text":{"content":text}}]
+            }}]})
+        };
+        assert!(validate_request_body(&make_body("가".repeat(1999))).is_ok());
+        assert!(validate_request_body(&make_body("가".repeat(2000))).is_ok());
+        let err = validate_request_body(&make_body("가".repeat(2001))).unwrap_err();
+        assert_eq!(err.0, "INVALID_ARGUMENTS");
+        assert!(err.1.contains("2000"));
+
+        assert!(validate_request_body(&make_body("😀".repeat(1000))).is_ok());
+        assert_eq!(
+            validate_request_body(&make_body("😀".repeat(1001))).unwrap_err().0,
+            "INVALID_ARGUMENTS"
+        );
+
+        let rt = |n: usize| {
+            let items: Vec<_> = (0..n)
+                .map(|_| json!({"type":"text","text":{"content":"a"}}))
+                .collect();
+            json!({"children":[{"object":"block","type":"paragraph","paragraph":{"rich_text":items}}]})
+        };
+        assert!(validate_request_body(&rt(100)).is_ok());
+        let err = validate_request_body(&rt(101)).unwrap_err();
+        assert_eq!(err.0, "INVALID_ARGUMENTS");
+        assert!(err.1.contains("100"));
+
+        let oversized = json!({"padding": "x".repeat(MAX_REQUEST_BYTES + 1)});
+        let err = validate_request_body(&oversized).unwrap_err();
+        assert_eq!(err.0, "INVALID_ARGUMENTS");
+        assert!(err.1.contains("500KB"));
+    }
+
+    fn spawn_mock_server(
+        responses: Vec<(String, String, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let handle = std::thread::spawn(move || {
+            for (expected_method, expected_path, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                let parts: Vec<&str> = first_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or_default();
+                let path = parts.get(1).copied().unwrap_or_default();
+                seen_clone.lock().unwrap().push(format!("{method} {path}"));
+                assert_eq!((method, path), (expected_method.as_str(), expected_path.as_str()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    #[test]
+    fn update_preflights_paginated_protected_child_and_limits_with_zero_mutations() {
+        let pid = "123456789abcdef0123456789abcdef0";
+        let b1 = "11111111111111111111111111111111";
+        let b2 = "22222222222222222222222222222222";
+
+        // Case 1: oversized content rejects before any HTTP call
+        let (base, seen, handle) = spawn_mock_server(vec![]);
+        let mut client = Client::new(base, "secret".into()).unwrap();
+        let err = client
+            .rest(
+                "notion.update",
+                &json!({"page_id":pid,"title":"New","content":"가".repeat(2001),"mode":"replace"}),
+                10,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "INVALID_ARGUMENTS");
+        assert!(!client.title_updated && !client.content_updated);
+        assert!(seen.lock().unwrap().is_empty());
+        drop(handle);
+
+        // Case 2: child_database on second paginated children page blocks title PATCH
+        let (base, seen, handle) = spawn_mock_server(vec![
+            (
+                "GET".into(),
+                format!("/blocks/{pid}/children"),
+                json!({"results":[{"id":b1,"type":"paragraph"}],"has_more":true,"next_cursor":"c2"}).to_string(),
+            ),
+            (
+                "GET".into(),
+                format!("/blocks/{pid}/children?start_cursor=c2"),
+                json!({"results":[{"id":b2,"type":"child_database"}],"has_more":false}).to_string(),
+            ),
+        ]);
+        let mut client = Client::new(base, "secret".into()).unwrap();
+        let err = client
+            .rest(
+                "notion.update",
+                &json!({"page_id":pid,"title":"New","content":"Body","mode":"replace"}),
+                10,
+            )
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.0, "INVALID_ARGUMENTS");
+        assert!(!client.title_updated && !client.content_updated);
+        let calls = seen.lock().unwrap().clone();
+        assert!(calls.iter().all(|c| c.starts_with("GET ")));
+        assert_eq!(calls.len(), 2);
+
+        // Case 3: ordinary 2-child replace preserves title -> append -> archive -> archive order
+        let (base, seen, handle) = spawn_mock_server(vec![
+            (
+                "GET".into(),
+                format!("/blocks/{pid}/children"),
+                json!({"results":[{"id":b1,"type":"paragraph"},{"id":b2,"type":"paragraph"}],"has_more":false}).to_string(),
+            ),
+            ("PATCH".into(), format!("/pages/{pid}"), json!({"id":pid}).to_string()),
+            ("PATCH".into(), format!("/blocks/{pid}/children"), json!({"results":[]}).to_string()),
+            ("PATCH".into(), format!("/blocks/{b1}"), json!({"archived":true}).to_string()),
+            ("PATCH".into(), format!("/blocks/{b2}"), json!({"archived":true}).to_string()),
+        ]);
+        let mut client = Client::new(base, "secret".into()).unwrap();
+        client
+            .rest(
+                "notion.update",
+                &json!({"page_id":pid,"title":"New","content":"Body","mode":"replace"}),
+                10,
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert!(client.title_updated && client.content_updated);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                format!("GET /blocks/{pid}/children"),
+                format!("PATCH /pages/{pid}"),
+                format!("PATCH /blocks/{pid}/children"),
+                format!("PATCH /blocks/{b1}"),
+                format!("PATCH /blocks/{b2}"),
+            ]
         );
     }
 }

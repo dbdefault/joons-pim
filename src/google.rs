@@ -1,7 +1,11 @@
 use super::{
     Cow, MISSING, Result, UPSTREAM, V, command, detailed, env, error_text, json, next_cursor,
 };
-use std::process::{Command, Output};
+use std::io::{self, Read};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const GWS_AUTH: super::Error = (
     "GWS_AUTH_REQUIRED",
@@ -28,13 +32,64 @@ fn cli_failure(out: &Output, data: Option<&V>) -> super::Error {
 }
 
 fn execute(c: &mut Command) -> Result<Output> {
-    c.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            MISSING
-        } else {
-            UPSTREAM
+    execute_with_timeout(c, Duration::from_secs(30))
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = tx.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+        })
+        .map_err(|_| UPSTREAM)?;
+    Ok(rx)
+}
+
+fn execute_with_timeout(c: &mut Command, timeout: Duration) -> Result<Output> {
+    const TIMEOUT: super::Error = (
+        "UPSTREAM_TIMEOUT",
+        Cow::Borrowed("Google command timed out; write outcome may be unknown."),
+    );
+    let deadline = Instant::now() + timeout;
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => MISSING,
+            _ => UPSTREAM,
+        })?;
+    let result = (|| {
+        let stdout = drain(child.stdout.take().ok_or(UPSTREAM)?)?;
+        let stderr = drain(child.stderr.take().ok_or(UPSTREAM)?)?;
+        let collect = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => TIMEOUT,
+                    mpsc::RecvTimeoutError::Disconnected => UPSTREAM,
+                })?
+                .map_err(|_| UPSTREAM)
+        };
+        let stdout = collect(stdout)?;
+        let stderr = collect(stderr)?;
+        loop {
+            if let Some(status) = child.try_wait().map_err(|_| UPSTREAM)? {
+                return Ok(Output { status, stdout, stderr });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TIMEOUT);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-    })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn gws_command() -> Command {
@@ -218,9 +273,22 @@ const KEEP_WRITE: &str = r#"const a=/*arguments*/;
     try {
       if(update){
         const q=a.query.toLowerCase();
-        const card=[...document.querySelectorAll('/*cards*/')].find(n=>
+        const raw=[...document.querySelectorAll('/*cards*/')].filter(n=>
           visible(n) && (n.innerText||'').toLowerCase().includes(q));
-        if(!card) return {url,error_code:'NOT_FOUND',error:'Matching Keep note card not found'};
+        const seen=new Set();
+        const cards=[];
+        for(const n of raw){
+          if(raw.some(o=>o!==n && o.contains(n))) continue;
+          const id=(n.getAttribute('data-id')||'').trim();
+          if(id){
+            if(seen.has('id:'+id)) continue;
+            seen.add('id:'+id);
+          }
+          cards.push(n);
+        }
+        if(cards.length===0) return {url,error_code:'NOT_FOUND',error:'Matching Keep note card not found'};
+        if(cards.length>1) return {url,error_code:'AMBIGUOUS_MATCH',error:`Multiple (${cards.length}) Keep notes matched query; refine query to match exactly one.`};
+        const card=cards[0];
         matched=card.innerText;
         card.click();
         await sleep(1000);
@@ -322,6 +390,10 @@ fn keep(name: &str, a: &V, query: &str, limit: usize) -> Result<V> {
     if let Some(code) = data.as_ref().and_then(|v| v["error_code"].as_str()) {
         let fallback = match code {
             "NOT_FOUND" => ("NOT_FOUND", Cow::Borrowed("No matching Keep note.")),
+            "AMBIGUOUS_MATCH" => (
+                "AMBIGUOUS_MATCH",
+                Cow::Borrowed("Multiple Keep notes matched query."),
+            ),
             "KEEP_DOM_ERROR" => ("KEEP_DOM_ERROR", Cow::Borrowed("Keep editor failed.")),
             _ => UPSTREAM,
         };
@@ -425,6 +497,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sleeping_cli_times_out() {
+        if env::var_os("JOONS_PIM_SLEEP_FIXTURE").is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        let mut child = command(env::current_exe().unwrap().to_str().unwrap());
+        child
+            .arg("sleeping_cli_times_out")
+            .env("JOONS_PIM_SLEEP_FIXTURE", "1");
+        let err = execute_with_timeout(&mut child, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.0, "UPSTREAM_TIMEOUT");
+    }
+
+    #[test]
     fn keep_scripts_share_card_selector_and_drop_prequery() {
         let expected_query = format!("document.querySelectorAll('{KEEP_CARD_SELECTOR}')");
         assert!(!KEEP.contains("querySelectorAll"));
@@ -516,5 +602,14 @@ mod tests {
         assert!(script.contains("typeof getComputedStyle==='function'"));
         assert!(script.contains("s.display==='none'"));
         assert!(script.contains("s.visibility==='hidden'"));
+    }
+
+    #[test]
+    fn keep_write_guards_zero_one_and_multiple_matches() {
+        let script = keep_script(true, &json!({"query":"invoice","text":"updated"}));
+        assert!(script.contains("if(cards.length===0) return {url,error_code:'NOT_FOUND'"));
+        assert!(script.contains("if(cards.length>1) return {url,error_code:'AMBIGUOUS_MATCH'"));
+        assert!(script.contains("raw.some(o=>o!==n && o.contains(n))"));
+        assert!(script.contains("seen.has('id:'+id)"));
     }
 }

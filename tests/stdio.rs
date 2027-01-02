@@ -296,7 +296,7 @@ fn cli_commands_and_auth_errors() {
         &[
             call(
                 "tasks.update",
-                json!({"tasklist_id":"l","task_id":"t","notes":"","due":"tomorrow","status":"needsAction","title":"new"}),
+                json!({"tasklist_id":"l","task_id":"t","notes":"","due":"2026-12-02T00:00:00Z","status":"needsAction","title":"new"}),
             ),
             call("tasks.delete", json!({"task_id":"t"})),
             call("keep.create", note.clone()),
@@ -307,7 +307,7 @@ fn cli_commands_and_auth_errors() {
     assert_eq!(r[0]["params"], json!({"tasklist":"l","task":"t"}));
     assert_eq!(
         r[0]["body"],
-        json!({"notes":"","due":"tomorrow","status":"needsAction","title":"new"})
+        json!({"notes":"","due":"2026-12-02T00:00:00Z","status":"needsAction","title":"new"})
     );
     assert_eq!(
         r[1],
@@ -440,8 +440,8 @@ fn rest_search_page_database_and_auth() {
 fn rest_page_writes() {
     let (url, worker) = http(vec![
         (201, r#"{"id":"p"}"#),
-        (200, "{}"),
         (200, r#"{"results":[{"id":"old"}]}"#),
+        (200, "{}"),
         (200, "{}"),
         (200, "{}"),
         (200, "{}"),
@@ -479,12 +479,12 @@ fn rest_page_writes() {
         req[0].1["properties"]["title"]["title"][0]["text"]["content"],
         "A"
     );
-    assert_eq!(req[1].0, "PATCH /v1/pages/p HTTP/1.1");
+    assert_eq!(req[1].0, "GET /v1/blocks/p/children HTTP/1.1");
+    assert_eq!(req[2].0, "PATCH /v1/pages/p HTTP/1.1");
     assert_eq!(
-        req[1].1["properties"]["title"]["title"][0]["text"]["content"],
+        req[2].1["properties"]["title"]["title"][0]["text"]["content"],
         "B"
     );
-    assert_eq!(req[2].0, "GET /v1/blocks/p/children HTTP/1.1");
     assert_eq!(req[3].0, "PATCH /v1/blocks/p/children HTTP/1.1");
     assert_eq!(
         req[4],

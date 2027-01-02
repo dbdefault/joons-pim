@@ -254,7 +254,7 @@ fn catalog() -> V {
         ),
         update(
             "keep.update",
-            "Edit the first matching Keep note with user approval. Append follows replacement.",
+            "Edit the unique matching Keep note with user approval. Append follows replacement.",
             json!({"query":text,"title":string,"text":string,"append":string}),
             "query",
             &["title", "text", "append"]
